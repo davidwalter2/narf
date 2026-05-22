@@ -207,7 +207,7 @@ def _histo_boost(df, name, axes, cols, storage = bh.storage.Weight(), force_atom
         for idim, (size, tensor_axis) in enumerate(zip(tensor_shape, tensor_axes)):
             if isinstance(tensor_axis, bh.axis.Axis):
                 if tensor_axis.size != size:
-                    raise ValueError("Tensor axis must have the same size as the corresponding tensor dimension")
+                    raise ValueError(f"Tensor axis must have the same size as the corresponding tensor dimension, got tensor axis size of {tensor_axis.size } and tensor dimension of {size}")
                 python_axes.append(tensor_axis)
             elif isinstance(tensor_axis, str):
                 python_axes.append(hist.axis.Integer(0, size, underflow=False, overflow=False, name = tensor_axis))

@@ -46,7 +46,7 @@ for i, idata in enumerate(data_split):
 # convert awkward array to rdf
 df = ak.to_rdataframe(akdict)
 
-ROOT.ROOT.RDF.Experimental.AddProgressBar(df)
+ROOT.ROOT.RDF.AddProgressBar(df)
 
 cols = list(akdict.keys())
 

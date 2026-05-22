@@ -13,7 +13,7 @@
 
 namespace narf {
 
-// adapted from ROOT::RDF::Experimental::ProgressHelper
+// adapted from ROOT::RDF::ProgressHelper
 class ProgressHelper {
 private:
    double EvtPerSec() const;
@@ -195,7 +195,7 @@ public:
 
 };
 
-    // adapted from ROOT::RDF::Experimental::ProgressBarAction
+    // adapted from ROOT::RDF::ProgressBarAction
 
     class ProgressBarAction final : public ROOT::Detail::RDF::RActionImpl<ProgressBarAction> {
     public:
