@@ -276,8 +276,9 @@ def _histo_boost(df, name, axes, cols, storage = bh.storage.Weight(), force_atom
     tensor_weight = False
     tensor_scalar_type = None
     tensor_shape = []
+    sparse_column = None
 
-    for coltype in coltypes[nargs:]:
+    for idx, coltype in enumerate(coltypes[nargs:], nargs):
         traits = ROOT.narf.tensor_traits[coltype]
 
         if traits.is_tensor:
@@ -287,6 +288,8 @@ def _histo_boost(df, name, axes, cols, storage = bh.storage.Weight(), force_atom
             if tensor_weight and traits.tensor_type.Scalar != tensor_scalar_type:
                 raise RuntimeError(f"Incompatible tensor types {traits.tensor_type} and {tensor_type}")
 
+            if getattr(traits, "sparse_weights", False):
+                sparse_column = idx
             tensor_weight = True
             tensor_scalar_type = traits.tensor_type.Scalar
             # TODO also/instead handle the case that tensor axes are in common and elements should be multiplied directly
@@ -301,6 +304,8 @@ def _histo_boost(df, name, axes, cols, storage = bh.storage.Weight(), force_atom
         if tensor_axes is None:
             tensor_axes = [None]*len(tensor_shape)
 
+        if len(tensor_axes) != len(tensor_shape):
+            raise ValueError("Expected one tensor axis for each dimension")
         for idim, (size, tensor_axis) in enumerate(zip(tensor_shape, tensor_axes)):
             if isinstance(tensor_axis, bh.axis.Axis):
                 if tensor_axis.size != size:
@@ -351,8 +356,17 @@ def _histo_boost(df, name, axes, cols, storage = bh.storage.Weight(), force_atom
             )
             for ax in axes
         )
-        and tensor_col_ok
+        and (tensor_col_ok or sparse_column is not None)
     )
+
+    if sparse_column is not None and not can_use_flat:
+        # Boost expects a materialized Eigen tensor. The flat helper handles
+        # sparse weights directly and chooses its own dense fallback.
+        dense = "narf_dense_" + uuid.uuid4().hex
+        df = df.Define(dense, cols[sparse_column] + ".dense()")
+        cols = list(cols)
+        cols[sparse_column] = dense
+        coltypes[sparse_column] = df.GetColumnType(dense)
 
     if can_use_flat:
         # Opt in for dense variations. A sparse tensor or a low-statistics
@@ -363,7 +377,6 @@ def _histo_boost(df, name, axes, cols, storage = bh.storage.Weight(), force_atom
 
         packed = (
             contiguous_tensor and tensor_weight and force_atomic
-            and len(tensor_axes) == len(tensor_shape)
             and all(ax.extent == ax.size for ax in python_axes[len(axes):])
             and math.prod(ax.extent for ax in python_axes)
                 * (16 if isinstance(storage, bh.storage.Weight) else 8) <= 512 * 1024**2

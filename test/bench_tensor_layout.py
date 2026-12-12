@@ -10,6 +10,7 @@ import ROOT, hist, numpy as np, time, gc
 ROOT.ROOT.EnableImplicitMT(4)
 import narf.histutils as hu
 
+
 def trial(packed, n, bins):
     df = (
         ROOT.RDataFrame(n)
