@@ -447,8 +447,11 @@ def _histo_boost(df, name, axes, cols, storage = bh.storage.Weight(), force_atom
             flat_axes,
             tensor_elem_offsets,
         )
-        targs = tuple([type(df), type(helper)] + coltypes)
-        res = ROOT.narf.book_helper[targs](df, ROOT.std.move(helper), cols)
+        # Let RDF JIT the column packs together when the graph runs. This
+        # keeps cppyy from instantiating a separate Book shim per signature.
+        res = ROOT.narf.book_helper[type(df), type(helper)](
+            df, ROOT.std.move(helper), cols
+        )
 
         res._hist = _hist
         res._GetPtr = res.GetPtr
