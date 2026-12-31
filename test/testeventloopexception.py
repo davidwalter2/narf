@@ -59,6 +59,24 @@ class EventLoopTest(unittest.TestCase):
                         self.assertTrue(total.IsReady())
                         self.assertEqual(total.GetValue(), 5000 if nodes else 10000)
 
+    def test_missing_luminosity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "data.root")
+            df = ROOT.RDataFrame(2).Define("run", "1u").Define("luminosityBlock", "2u")
+            df.Snapshot("Events", path, ["run", "luminosityBlock"])
+            csv = Path(tmp) / "lumi.csv"
+            csv.write_text("# source\n#run:fill,ls,recorded(/fb)\n1:1,1:1,1.0\n")
+            data = narf.Dataset("data", [path], is_data=True, lumi_csv=str(csv))
+
+            def build(events, dataset):
+                return [], (events.Sum("run"), events.Count())
+
+            # The lumi helper marks even a failed lookup as seen. A retry
+            # would silently yield zero instead of reporting the missing row.
+            with self.assertRaisesRegex(RuntimeError, "luminosity loop") as exc:
+                narf.build_and_run([data], build, lumi_tree="Events")
+            self.assertIn("lumi not found", str(exc.exception.__cause__))
+
     def test_build_and_run(self):
         def build(df, dataset):
             expr = "narf_test::weight(rdfentry_)" if dataset.name == "bad" else "1."

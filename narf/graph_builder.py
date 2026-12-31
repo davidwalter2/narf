@@ -96,12 +96,21 @@ def build_and_run(datasets, build_function, lumi_tree = "LuminosityBlocks", even
     else:
         interval = 5*60
 
+    def run_graphs(graphs, every, loop):
+        try:
+            ROOT.narf.RunGraphsWithProgressBar(graphs, every, interval)
+        except Exception as e:
+            # The partial results must never be written or evaluated again.
+            raise RuntimeError(
+                f"The {loop} loop was interrupted by an exception, the results are incomplete"
+            ) from e
+
     if lumidfs:
         # need to flush before the event loop to keep output consistently ordered
         print("begin lumi loop", flush = True)
         # call every entry for lumi tree otherwise not enough statistics for
         # printouts every 1s usually
-        ROOT.narf.RunGraphsWithProgressBar(lumidfs, 1, interval)
+        run_graphs(lumidfs, 1, "luminosity")
         print("end lumi loop")
     time_done_lumi = time.time()
 
@@ -109,13 +118,7 @@ def build_and_run(datasets, build_function, lumi_tree = "LuminosityBlocks", even
         print(name, val.GetValue())
 
     print("begin event loop", flush = True)
-    try:
-        ROOT.narf.RunGraphsWithProgressBar(dfs, 1000, interval)
-    except Exception as e:
-        # the results are incomplete: never write them out
-        raise RuntimeError(
-            "The event loop was interrupted by an exception, the results are incomplete"
-        ) from e
+    run_graphs(dfs, 1000, "event")
     print("done event loop")
     time_done_event = time.time()
 
