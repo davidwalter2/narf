@@ -3,6 +3,7 @@
 #define NARF_TRAITS_H
 
 
+#include <ROOT/RDF/Utils.hxx>
 #include <boost/histogram.hpp>
 #include <eigen3/Eigen/Dense>
 #include <eigen3/unsupported/Eigen/CXX11/Tensor>

@@ -172,6 +172,11 @@ def hist_to_pyroot_boost(hist_hist, tensor_rank = 0, force_atomic = False):
 
     return pyroot_boost_hist
 
+@functools.lru_cache(maxsize=None)
+def _flat_numeric(coltype):
+    return ROOT.narf.flat_numeric[coltype].value
+
+
 def _tensor_fill_buffer(axes, tensor_shape, storage):
     """Keep Eigen elements adjacent, with the first tensor index varying fastest.
 
@@ -276,6 +281,7 @@ def _histo_boost(df, name, axes, cols, storage = bh.storage.Weight(), force_atom
     tensor_weight = False
     tensor_scalar_type = None
     tensor_shape = []
+    tensor_column = None
     sparse_column = None
 
     for idx, coltype in enumerate(coltypes[nargs:], nargs):
@@ -288,6 +294,7 @@ def _histo_boost(df, name, axes, cols, storage = bh.storage.Weight(), force_atom
             if tensor_weight and traits.tensor_type.Scalar != tensor_scalar_type:
                 raise RuntimeError(f"Incompatible tensor types {traits.tensor_type} and {tensor_type}")
 
+            tensor_column = idx
             if getattr(traits, "sparse_weights", False):
                 sparse_column = idx
             tensor_weight = True
@@ -369,6 +376,14 @@ def _histo_boost(df, name, axes, cols, storage = bh.storage.Weight(), force_atom
         coltypes[sparse_column] = df.GetColumnType(dense)
 
     if can_use_flat:
+        # Diagnose invalid axes or scalar weights here, while the histogram
+        # and column names are available, before running any event loops.
+        for idx, (col, coltype) in enumerate(zip(cols, coltypes)):
+            if idx != tensor_column and not _flat_numeric(coltype):
+                raise TypeError(
+                    f"Histogram {name!r} requires a numeric column for {col!r}, got {coltype}"
+                )
+
         # Opt in for dense variations. A sparse tensor or a low-statistics
         # histogram may never amortize the final transpose. Defer allocation
         # of the output until retrieval to avoid duplicating the entire graph.

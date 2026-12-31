@@ -24,6 +24,15 @@
 
 namespace narf {
 
+// Check the same scalar conversion as Exec before deferring compilation
+// to the shared ROOT event loop. For collection columns Exec sees elements.
+template <class T, bool = ROOT::Internal::RDF::IsDataContainer<T>::value>
+struct flat_numeric : std::is_constructible<double, const T &> {};
+
+template <class T>
+struct flat_numeric<T, true>
+    : std::is_constructible<double, const typename T::value_type &> {};
+
 struct FlatAxis {
   enum Kind : uint8_t {
     Regular = 0,
@@ -338,7 +347,9 @@ private:
       } else {
         std::ptrdiff_t off = 0;
         std::ptrdiff_t bin = 0;
-        if (use_delta_base) {
+        // For an infinite scalar, adding a baseline and an opposite-signed
+        // delta can turn a well-defined infinite product into a NaN.
+        if (use_delta_base && std::isfinite(scale)) {
           for (size_t d = 0; d < r; ++d) {
             const int idx = axes[d].index(coords[d]);
             if (idx < 0)

@@ -123,6 +123,13 @@ def test_fill_flat_equivalence():
             a, b = (v[field], ref[field]) if field else (v, ref)
             np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-12)
 
+    invalid = df.Define("bad_string", 'std::string("not numeric")')
+    for cols in (["bad_string"], ["x", "bad_string"]):
+        with np.testing.assert_raises_regex(TypeError, "invalid_hist.*bad_string"):
+            invalid.HistoBoost("invalid_hist", [axes[0]], cols)
+    # A rejected booking must leave the graph usable.
+    assert invalid.Count().GetValue() == 10000
+
     # Verify growth=True falls through to boost path (which raises ValueError in convert_axis)
     try:
         hu._histo_boost(

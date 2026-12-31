@@ -20,6 +20,35 @@ template <class T> T varied(unsigned long long n) {
   return (n%3 ? 2. : -1.) * a * b;
 }
 """)
+# Invalid indices and capacity exhaustion must raise instead of silently
+# dropping an efficiency variation or writing outside the fixed buffer.
+assert ROOT.gInterpreter.Declare(r"""
+void check_sparse_bounds() {
+  narf::SparseTensor<1, 2> a, b;
+  for (int i : {-1, 2}) {
+    try {
+      a(i) = 0.;
+      throw std::runtime_error("accepted an invalid index");
+    } catch (const std::out_of_range &) {}
+  }
+  a(0) = 2.;
+  b(1) = 3.;
+  try {
+    a(1) = 4.;
+    throw std::runtime_error("overflowed sparse capacity");
+  } catch (const std::length_error &) {}
+  try {
+    (void)(a * b);
+    throw std::runtime_error("overflowed sparse product capacity");
+  } catch (const std::length_error &) {}
+  a.setConstant(1.);
+  a(1) = -2.;
+  if ((a * b).dense()(1) != -6.)
+    throw std::runtime_error("overlapping weights did not share one slot");
+}
+""")
+ROOT.check_sparse_bounds()
+
 for storage, atomic in [
     (hist.storage.Double(), True),
     (hist.storage.Weight(), True),
@@ -84,4 +113,31 @@ np.testing.assert_array_equal(flat.GetValue().values(flow=True), expected)
 np.testing.assert_array_equal(
     fallback.GetValue().values()[0], expected[:, 1:-1].sum(axis=0) / 2
 )
+
+# Nonfinite scalar factors must multiply each element directly. A signed
+# delta would produce inf - inf even when both weights are positive.
+for sign in (1, -1):
+    df = (
+        ROOT.RDataFrame(1)
+        .Define("x", "0")
+        .Define("scale", f"{sign} * std::numeric_limits<double>::infinity()")
+        .Define(
+            "sparse",
+            "narf::SparseTensor<3,16> t; t.setConstant(2.);"
+            " t(1) = 1.; t(2) = -1.; t(3) = 0.; return t;",
+        )
+        .Define("dense", "sparse.dense()")
+    )
+    for col in ["sparse", "dense"]:
+        result = df.HistoBoost(
+            "nonfinite_" + col,
+            [hist.axis.Integer(0, 1)],
+            ["x", col, "scale"],
+            storage=hist.storage.Double(),
+            force_atomic=True,
+        )
+        expected = np.full(16, sign * np.inf)
+        expected[2] = -sign * np.inf
+        expected[3] = np.nan
+        np.testing.assert_array_equal(result.GetValue().values()[0], expected)
 print("sparse weights OK")
