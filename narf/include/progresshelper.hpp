@@ -232,7 +232,10 @@ public:
     }
     };
 
-    unsigned int RunGraphsWithProgressBar(std::vector<ROOT::RDF::RNode> nodes, unsigned int nentry=1000, unsigned int interval=1) {
+    // Not an overload of RunGraphsWithProgressBar: after a C++ exception the python
+    // bindings try the next overload, which would hide the exception and run the
+    // event loop again on partially filled results.
+    unsigned int RunNodesWithProgressBar(std::vector<ROOT::RDF::RNode> nodes, unsigned int nentry=1000, unsigned int interval=1) {
 
         unsigned int total_files = 0;
         for (auto &node : nodes) {
@@ -266,7 +269,7 @@ public:
             nodes.emplace_back(ROOT::RDF::AsRNode(dataframe));
         }
 
-        return RunGraphsWithProgressBar(nodes, nentry, interval);
+        return RunNodesWithProgressBar(nodes, nentry, interval);
     }
 
 ProgressHelper::ProgressHelper(std::size_t increment, unsigned int totalFiles, unsigned int progressBarWidth,
