@@ -102,6 +102,27 @@ def test_fill_flat_equivalence():
     assert np.allclose(vc["value"], [3750.0] * 4)
     assert np.allclose(vc["variance"], [5625.0] * 4)
 
+    # Compare the dense layout to direct filling with physical flow bins,
+    # multiple tensor axes, scalar factors, nontrivial strides and variances.
+    for storage in (bh.storage.Double(), bh.storage.Weight()):
+        def book(packed):
+            return df.HistoBoost(
+                f"dense_{packed}", axes, ["x", "y", "b", "w", "t_dense_2d"],
+                storage=storage, force_atomic=True, contiguous_tensor=packed,
+                tensor_axes=["a", "c"], metadata={"source": "layout"},
+            )
+
+        direct, packed = book(False), book(True)
+        assert packed._fill_buffer.strides[-2] == packed._fill_buffer.itemsize
+        ROOT.RDF.RunGraphs([direct, packed])
+        got = packed.GetValue()
+        assert got is packed.GetPtr() and not hasattr(packed, "_fill_buffer")
+        assert got.metadata == {"source": "layout"} and got.axes == direct.GetValue().axes
+        v, ref = got.view(flow=True), direct.GetValue().view(flow=True)
+        for field in v.dtype.names or (None,):
+            a, b = (v[field], ref[field]) if field else (v, ref)
+            np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-12)
+
     # Verify growth=True falls through to boost path (which raises ValueError in convert_axis)
     try:
         hu._histo_boost(

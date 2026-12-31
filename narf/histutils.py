@@ -172,7 +172,19 @@ def hist_to_pyroot_boost(hist_hist, tensor_rank = 0, force_atomic = False):
 
     return pyroot_boost_hist
 
-def _histo_boost(df, name, axes, cols, storage = bh.storage.Weight(), force_atomic = None, tensor_axes = None, convert_to_hist = True, metadata = None):
+def _tensor_fill_buffer(axes, tensor_shape, storage):
+    """Keep Eigen elements adjacent, with the first tensor index varying fastest.
+
+    The axes in the returned view stay in public histogram order. Flow bins
+    on the tensor axes are excluded from this optimization by the caller.
+    """
+    shape = tuple(ax.extent for ax in axes)
+    dtype = np.dtype([("value", "f8"), ("variance", "f8")]) if isinstance(storage, bh.storage.Weight) else np.float64
+    buf = np.zeros((math.prod(tensor_shape), math.prod(shape)), dtype=dtype, order="F")
+    return buf.T.reshape(shape + tuple(tensor_shape), order="F")
+
+
+def _histo_boost(df, name, axes, cols, storage = bh.storage.Weight(), force_atomic = None, tensor_axes = None, convert_to_hist = True, metadata = None, contiguous_tensor=False):
     # first construct a histogram from the hist python interface, then construct a boost histogram
     # using PyROOT with compatible axes and storage types, adopting the underlying storage
     # of the python hist histogram
@@ -264,8 +276,9 @@ def _histo_boost(df, name, axes, cols, storage = bh.storage.Weight(), force_atom
     tensor_weight = False
     tensor_scalar_type = None
     tensor_shape = []
+    sparse_column = None
 
-    for coltype in coltypes[nargs:]:
+    for idx, coltype in enumerate(coltypes[nargs:], nargs):
         traits = ROOT.narf.tensor_traits[coltype]
 
         if traits.is_tensor:
@@ -275,6 +288,8 @@ def _histo_boost(df, name, axes, cols, storage = bh.storage.Weight(), force_atom
             if tensor_weight and traits.tensor_type.Scalar != tensor_scalar_type:
                 raise RuntimeError(f"Incompatible tensor types {traits.tensor_type} and {tensor_type}")
 
+            if getattr(traits, "sparse_weights", False):
+                sparse_column = idx
             tensor_weight = True
             tensor_scalar_type = traits.tensor_type.Scalar
             # TODO also/instead handle the case that tensor axes are in common and elements should be multiplied directly
@@ -289,6 +304,8 @@ def _histo_boost(df, name, axes, cols, storage = bh.storage.Weight(), force_atom
         if tensor_axes is None:
             tensor_axes = [None]*len(tensor_shape)
 
+        if len(tensor_axes) != len(tensor_shape):
+            raise ValueError("Expected one tensor axis for each dimension")
         for idim, (size, tensor_axis) in enumerate(zip(tensor_shape, tensor_axes)):
             if isinstance(tensor_axis, bh.axis.Axis):
                 if tensor_axis.size != size:
@@ -339,12 +356,37 @@ def _histo_boost(df, name, axes, cols, storage = bh.storage.Weight(), force_atom
             )
             for ax in axes
         )
-        and tensor_col_ok
+        and (tensor_col_ok or sparse_column is not None)
     )
 
+    if sparse_column is not None and not can_use_flat:
+        # Boost expects a materialized Eigen tensor. The flat helper handles
+        # sparse weights directly and chooses its own dense fallback.
+        dense = "narf_dense_" + uuid.uuid4().hex
+        df = df.Define(dense, f"narf::dense_tensor_weights({cols[sparse_column]})")
+        cols = list(cols)
+        cols[sparse_column] = dense
+        coltypes[sparse_column] = df.GetColumnType(dense)
+
     if can_use_flat:
-        _hist = hist.Hist(*python_axes, storage = storage, name = name, metadata = metadata)
-        view = _hist.view(flow = True)
+        # Opt in for dense variations. A sparse tensor or a low-statistics
+        # histogram may never amortize the final transpose. Defer allocation
+        # of the output until retrieval to avoid duplicating the entire graph.
+        def make_hist():
+            return hist.Hist(*python_axes, storage=storage, name=name, metadata=metadata)
+
+        packed = (
+            contiguous_tensor and tensor_weight and force_atomic
+            and all(ax.extent == ax.size for ax in python_axes[len(axes):])
+            and math.prod(ax.extent for ax in python_axes)
+                * (16 if isinstance(storage, bh.storage.Weight) else 8) <= 512 * 1024**2
+        )
+        if packed:
+            _hist = None
+            view = _tensor_fill_buffer(axes, tensor_shape, storage)
+        else:
+            _hist = make_hist()
+            view = _hist.view(flow=True)
         is_weight = isinstance(storage, bh.storage.Weight)
         elem_size = view.dtype.itemsize
         strides_acc = [int(s) // elem_size for s in view.strides]
@@ -405,19 +447,28 @@ def _histo_boost(df, name, axes, cols, storage = bh.storage.Weight(), force_atom
             flat_axes,
             tensor_elem_offsets,
         )
-        targs = tuple([type(df), type(helper)] + coltypes)
-        res = ROOT.narf.book_helper[targs](df, ROOT.std.move(helper), cols)
+        # Let RDF JIT the column packs together when the graph runs. This
+        # keeps cppyy from instantiating a separate Book shim per signature.
+        res = ROOT.narf.book_helper[type(df), type(helper)](
+            df, ROOT.std.move(helper), cols
+        )
 
         res._hist = _hist
         res._GetPtr = res.GetPtr
+        if packed:
+            res._fill_buffer = view
 
         def get_hist():
             res._GetPtr()
+            if res._hist is None:
+                result = make_hist()
+                np.copyto(result.view(flow=True), res._fill_buffer)
+                res._hist = result
+                del res._fill_buffer
             return res._hist
 
         def hist_getitem(*args, **kwargs):
-            res._GetPtr()
-            return res._hist.__getitem__(*args, **kwargs)
+            return get_hist().__getitem__(*args, **kwargs)
 
         ret_null = lambda : None
         res.__deref__ = get_hist

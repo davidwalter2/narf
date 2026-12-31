@@ -6,6 +6,7 @@
 #include "TROOT.h"
 #include "atomic_adaptor.hpp"
 #include "traits.hpp"
+#include "SparseTensor.hpp"
 
 #include <algorithm>
 #include <array>
@@ -280,6 +281,25 @@ private:
             target[off] += w;
           }
         }
+      }
+    }
+
+    __attribute__((noinline)) void fill_sparse(const double *coords, double scale,
+                                                double baseline, const SparseEntry *entries,
+                                                size_t count) noexcept {
+      std::ptrdiff_t off = 0, bin = 0;
+      for (size_t d = 0; d < rank; ++d) {
+        const int idx = axes[d].index(coords[d]);
+        if (idx < 0) return;
+        off += idx * axes[d].stride;
+        bin += idx * slot_axis_strides[d];
+      }
+      if (baseline != 0.0) atomic_add_relaxed(base_sum.data() + bin, scale * baseline);
+      for (size_t i = 0; i < count; ++i) {
+        const auto &entry = entries[i];
+        if (entry.value != baseline)
+          atomic_add_relaxed(target + off + tensor_elem_offsets[entry.index],
+                             scale * (entry.value - baseline));
       }
     }
 
@@ -695,7 +715,10 @@ private:
 
     auto process_arg = [&](const auto &arg) noexcept {
       using Ad = std::decay_t<decltype(arg)>;
-      if constexpr (tensor_traits<Ad>::is_tensor) {
+      if constexpr (sparse_weights_v<Ad>) {
+        // Dispatch after scalar factors, which may follow the tensor.
+        return;
+      } else if constexpr (tensor_traits<Ad>::is_tensor) {
         using scalar_t = typename Ad::Scalar;
         tsize = static_cast<size_t>(arg.size());
         if constexpr (std::is_same_v<scalar_t, double>) {
@@ -713,7 +736,21 @@ private:
     };
     (process_arg(std::get<Idxs>(tup)), ...);
 
-    if (td_f64) {
+    if constexpr ((sparse_weights_v<std::decay_t<std::tuple_element_t<Idxs, Tuple>>> || ...)) {
+      auto fill = [&](const auto &arg) {
+        using Ad = std::decay_t<decltype(arg)>;
+        if constexpr (sparse_weights_v<Ad>) {
+          if (fState->use_delta_base && std::isfinite(arg.baseline()) && std::isfinite(scale)) {
+            fState->fill_sparse(coords, scale, arg.baseline(), arg.entries(), arg.count());
+          } else {
+            // Per-slot buffers, weighted storage, or no room for base_sum.
+            const auto dense = arg.dense();
+            fState->fill_tensor_f64(slot, coords, scale, dense.data(), dense.size());
+          }
+        }
+      };
+      (fill(std::get<Idxs>(tup)), ...);
+    } else if (td_f64) {
       fState->fill_tensor_f64(slot, coords, scale, td_f64, tsize);
     } else if (td_f32) {
       fState->fill_tensor_f32(slot, coords, scale, td_f32, tsize);
@@ -725,42 +762,8 @@ private:
   template <typename Tuple, std::size_t... Idxs>
   inline void fill_tuple_iter(unsigned int slot, const Tuple &tup,
                               std::index_sequence<Idxs...>) noexcept {
-    constexpr std::size_t N = std::tuple_size_v<Tuple>;
-    const size_t r = fState->rank;
-    double coords[N > 0 ? N : 1];
-    size_t pos = 0;
-    double scale = 1.0;
-    const double *td_f64 = nullptr;
-    const float *td_f32 = nullptr;
-    size_t tsize = 0;
-
-    auto process_arg = [&](const auto &arg) noexcept {
-      using Ad = std::decay_t<decltype(arg)>;
-      if constexpr (tensor_traits<Ad>::is_tensor) {
-        using scalar_t = typename Ad::Scalar;
-        tsize = static_cast<size_t>(arg.size());
-        if constexpr (std::is_same_v<scalar_t, double>) {
-          td_f64 = arg.data();
-        } else {
-          td_f32 = arg.data();
-        }
-      } else {
-        if (pos < r) {
-          coords[pos++] = static_cast<double>(arg);
-        } else {
-          scale *= static_cast<double>(arg);
-        }
-      }
-    };
-    (process_arg(*std::get<Idxs>(tup)), ...);
-
-    if (td_f64) {
-      fState->fill_tensor_f64(slot, coords, scale, td_f64, tsize);
-    } else if (td_f32) {
-      fState->fill_tensor_f32(slot, coords, scale, td_f32, tsize);
-    } else {
-      fState->fill_scalar(slot, coords, scale);
-    }
+    fill_tuple_scalar(slot, std::forward_as_tuple(*std::get<Idxs>(tup)...),
+                      std::index_sequence<Idxs...>{});
   }
 
   template <std::size_t ColIdx, typename End_t, typename... Its>
