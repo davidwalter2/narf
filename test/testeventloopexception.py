@@ -1,35 +1,82 @@
-"""An exception in the event loop has to reach python instead of being hidden by a
-second run of the event loop (or by an incomplete result)."""
+"""A failed ROOT loop must propagate its exception without a second pass."""
+
+import tempfile
+import unittest
+from pathlib import Path
 
 import ROOT
 
 import narf
 
-ROOT.gInterpreter.Declare(
-    """
-double narf_test_throw(ULong64_t entry) {
-  if (entry == 5000) throw std::out_of_range("narf_test_throw");
-  ++narf_test_calls();
-  return entry;
-}
-""".replace(
-        "double narf_test_throw",
-        "std::atomic<int> &narf_test_calls() { static std::atomic<int> n{0}; return n; }\n"
-        "double narf_test_throw",
-        1,
-    )
-)
 
-df = ROOT.RDataFrame(10000)
-res = df.Define("x", "narf_test_throw(rdfentry_)").Sum("x")
+class EventLoopTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        ROOT.gInterpreter.Declare(
+            """
+            namespace narf_test {
+                std::atomic<unsigned int> failures{0};
+                unsigned int failure_count() { return failures.load(); }
 
-try:
-    ROOT.narf.RunGraphsWithProgressBar([df], 100, 300)
-except Exception as e:
-    assert "narf_test_throw" in str(e)
-else:
-    raise RuntimeError("the exception in the event loop was hidden")
+                double weight(ULong64_t entry) {
+                    if (entry == 5000) {
+                        ++failures;
+                        throw std::out_of_range("narf test failure");
+                    }
+                    return 1.;
+                }
+            }
+            """
+        )
 
-# one pass only
-assert ROOT.narf_test_calls().load() < 10000
-print("ok")
+    def test_progress_helpers(self):
+        for nodes in (False, True):
+            for fail in (False, True):
+                with self.subTest(nodes=nodes, fail=fail):
+                    df = ROOT.RDataFrame(10000)
+                    if nodes:
+                        # Match the explicit RNode vector in flow_training_snapshot.py.
+                        source = df.Filter("rdfentry_ % 2 == 0")
+                        graphs = ROOT.std.vector("ROOT::RDF::RNode")()
+                        graphs.push_back(ROOT.RDF.AsRNode(source))
+                        run = ROOT.narf.RunNodesWithProgressBar
+                    else:
+                        source = df
+                        graphs = [df]
+                        run = ROOT.narf.RunGraphsWithProgressBar
+
+                    expr = "narf_test::weight(rdfentry_)" if fail else "1."
+                    total = source.Define("weight", expr).Sum("weight")
+                    if fail:
+                        # Count the offending entry itself, independent of thread order.
+                        before = ROOT.narf_test.failure_count()
+                        with self.assertRaisesRegex(Exception, "narf test failure"):
+                            run(graphs, 100, 300)
+                        self.assertEqual(ROOT.narf_test.failure_count() - before, 1)
+                    else:
+                        run(graphs, 100, 300)
+                        # GetValue would run an unexecuted graph and mask a regression.
+                        self.assertTrue(total.IsReady())
+                        self.assertEqual(total.GetValue(), 5000 if nodes else 10000)
+
+    def test_build_and_run(self):
+        def build(df, dataset):
+            expr = "narf_test::weight(rdfentry_)" if dataset.name == "bad" else "1."
+            return [], (df.Define("weight", expr).Sum("weight"), df.Count())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "events.root")
+            ROOT.RDataFrame(10000).Define("x", "1").Snapshot("Events", path, ["x"])
+            result = narf.build_and_run([narf.Dataset("good", [path])], build)
+            self.assertEqual(result["good"]["event_count"], 10000)
+            self.assertEqual(result["good"]["weight_sum"], 10000)
+
+            before = ROOT.narf_test.failure_count()
+            with self.assertRaisesRegex(RuntimeError, "event loop was interrupted") as exc:
+                narf.build_and_run([narf.Dataset("bad", [path])], build)
+            self.assertIn("narf test failure", str(exc.exception.__cause__))
+            self.assertEqual(ROOT.narf_test.failure_count() - before, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
